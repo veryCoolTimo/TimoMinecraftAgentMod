@@ -1,0 +1,291 @@
+================================================================================
+                         FORGE MOD PLAN
+                  AI Agent для Minecraft - Тело (NPC)
+================================================================================
+
+Расположение: ~/Downloads/codeprojects/MineTimoAgent/
+
+--------------------------------------------------------------------------------
+АРХИТЕКТУРА
+--------------------------------------------------------------------------------
+
+Forge Mod - это серверный мод, который:
+- Создаёт NPC-сущность (на базе FakePlayer)
+- Выполняет атомарные действия (move, place, break, say)
+- Собирает WorldState и отправляет в Brain Service
+- Получает Actions от Brain и выполняет их
+- Обрабатывает команды игроков (!agent, /agent)
+
+Мод НЕ принимает решений - только исполняет и репортит состояние.
+
+--------------------------------------------------------------------------------
+СТРУКТУРА ПРОЕКТА
+--------------------------------------------------------------------------------
+
+forge-mod/
+├── build.gradle
+├── gradle.properties
+├── settings.gradle
+├── gradlew / gradlew.bat
+├── src/main/java/com/timo/agent/
+│   │
+│   ├── AgentMod.java                 # @Mod главный класс
+│   │
+│   ├── entity/
+│   │   ├── AgentPlayer.java          # FakePlayer-based NPC
+│   │   └── AgentPlayerManager.java   # Spawn/despawn/get instance
+│   │
+│   ├── actions/
+│   │   ├── Action.java               # Interface
+│   │   ├── ActionResult.java         # Enum: OK, RUNNING, FAIL
+│   │   ├── ActionContext.java        # Контекст выполнения
+│   │   ├── impl/
+│   │   │   ├── SayAction.java
+│   │   │   ├── MoveToAction.java
+│   │   │   ├── LookAtAction.java
+│   │   │   ├── FollowAction.java
+│   │   │   ├── StopAction.java
+│   │   │   ├── ScanAction.java
+│   │   │   ├── PlaceBlockAction.java
+│   │   │   ├── BreakBlockAction.java
+│   │   │   ├── InteractBlockAction.java
+│   │   │   ├── EquipAction.java
+│   │   │   └── WaitAction.java
+│   │   └── ActionRegistry.java       # type -> Action class mapping
+│   │
+│   ├── brain/
+│   │   ├── BrainClient.java          # HTTP клиент к localhost:8765
+│   │   ├── BrainResponse.java        # DTO для ответа
+│   │   └── WorldStateBuilder.java    # Собирает JSON snapshot мира
+│   │
+│   ├── commands/
+│   │   ├── AgentCommand.java         # /agent spawn|despawn|status|goal
+│   │   └── CommandRegistry.java
+│   │
+│   ├── chat/
+│   │   └── ChatHandler.java          # Обработка !agent в чате
+│   │
+│   ├── tick/
+│   │   ├── AgentTickHandler.java     # Главный цикл (каждый тик)
+│   │   └── BrainSyncTask.java        # Async запросы к brain
+│   │
+│   └── config/
+│       └── AgentConfig.java          # Forge Config
+│
+├── src/main/resources/
+│   ├── META-INF/mods.toml            # Мод метаданные
+│   ├── pack.mcmeta
+│   └── assets/timoagent/
+│       └── lang/en_us.json
+│
+└── docs/
+    └── plan_mod.txt                  # Этот файл
+
+--------------------------------------------------------------------------------
+КОМПОНЕНТЫ
+--------------------------------------------------------------------------------
+
+### AgentPlayer (FakePlayer)
+
+Наследует от ServerPlayer через FakePlayer паттерн:
+- Имеет UUID, имя "TimoAgent"
+- Спавнится по команде /agent spawn
+- Имеет инвентарь, здоровье, голод
+- Может взаимодействовать с миром как игрок
+- Виден другим игрокам
+
+```java
+public class AgentPlayer extends ServerPlayer {
+    private Queue<Action> actionQueue;
+    private Action currentAction;
+    private AgentState state; // IDLE, RUNNING, STUCK, ERROR
+
+    public void tick() {
+        if (currentAction != null) {
+            ActionResult result = currentAction.tick(this);
+            if (result != ActionResult.RUNNING) {
+                currentAction = actionQueue.poll();
+            }
+        }
+    }
+}
+```
+
+### Action Interface
+
+```java
+public interface Action {
+    String getType();
+    ActionResult tick(AgentPlayer agent);
+    void start(AgentPlayer agent);
+    void cancel();
+    JsonObject toJson();
+    static Action fromJson(JsonObject json);
+}
+
+public enum ActionResult {
+    OK,      // Завершено успешно
+    RUNNING, // Ещё выполняется
+    FAIL     // Ошибка (+ причина)
+}
+```
+
+### WorldStateBuilder
+
+Собирает snapshot мира каждую секунду:
+- Позиция агента, здоровье, инвентарь
+- Ближайшие игроки (16 блоков)
+- Ближайшие мобы (16 блоков)
+- Важные блоки (сундуки, верстаки, руды)
+- Текущее действие и прогресс
+- Последние события (чат, урон)
+
+### BrainClient
+
+Async HTTP клиент:
+- Использует Java HttpClient (Java 11+)
+- Non-blocking запросы
+- CompletableFuture для callback
+- Retry логика при ошибках
+- Таймаут 5 секунд
+
+```java
+public class BrainClient {
+    private final HttpClient client;
+    private final String brainUrl = "http://127.0.0.1:8765";
+
+    public CompletableFuture<BrainResponse> decide(WorldState state, String command) {
+        // POST /decide
+    }
+}
+```
+
+### AgentTickHandler
+
+Главный цикл, подписан на ServerTickEvent:
+
+```java
+@SubscribeEvent
+public void onServerTick(ServerTickEvent event) {
+    if (event.phase != Phase.END) return;
+
+    AgentPlayer agent = AgentPlayerManager.get();
+    if (agent == null) return;
+
+    // Каждый тик - обновляем action
+    agent.tick();
+
+    // Каждые 20 тиков - синхронизация с brain
+    if (tickCounter++ % 20 == 0) {
+        if (shouldRequestBrain()) {
+            requestBrainAsync();
+        }
+    }
+}
+```
+
+### Commands
+
+/agent spawn [x y z]     - создать NPC
+/agent despawn           - удалить NPC
+/agent status            - текущее состояние
+/agent goal <текст>      - задать цель
+/agent stop              - остановить текущее действие
+/agent tp <player>       - телепорт к игроку
+/agent debug             - включить debug режим
+
+### Chat Handler
+
+Слушает ServerChatEvent:
+- "!agent <текст>" - команда агенту
+- "@TimoAgent <текст>" - обращение к агенту
+- Агент отвечает в чат от своего имени
+
+--------------------------------------------------------------------------------
+ЭТАПЫ РЕАЛИЗАЦИИ
+--------------------------------------------------------------------------------
+
+1. [  ] Настройка окружения (Java 17, Gradle)
+2. [  ] Создать проект из Forge MDK
+3. [  ] Базовая структура мода (AgentMod.java, mods.toml)
+4. [  ] AgentPlayer класс (spawn/despawn)
+5. [  ] AgentPlayerManager (singleton управление)
+6. [  ] /agent spawn и /agent despawn команды
+7. [  ] Action interface + ActionResult
+8. [  ] SayAction (простейшее действие)
+9. [  ] MoveToAction с pathfinding
+10. [  ] StopAction
+11. [  ] WorldStateBuilder (базовый JSON)
+12. [  ] BrainClient (HTTP async)
+13. [  ] AgentTickHandler (main loop)
+14. [  ] ChatHandler (!agent команды)
+15. [  ] LookAtAction
+16. [  ] FollowAction
+17. [  ] PlaceBlockAction
+18. [  ] BreakBlockAction
+19. [  ] ScanAction
+20. [  ] InteractBlockAction
+21. [  ] EquipAction
+22. [  ] WaitAction
+23. [  ] Полный WorldState (events, errors)
+24. [  ] Config (Forge Config API)
+25. [  ] Тестирование с Brain Service
+26. [  ] Сборка и деплой на сервер
+
+--------------------------------------------------------------------------------
+GRADLE КОНФИГУРАЦИЯ
+--------------------------------------------------------------------------------
+
+gradle.properties:
+  minecraft_version=1.20.1
+  forge_version=47.4.0
+  mod_id=timoagent
+  mod_name=TimoAgent
+  mod_version=1.0.0
+  mod_group=com.timo.agent
+
+Зависимости:
+  - Minecraft Forge 1.20.1-47.4.0
+  - Java 17
+
+--------------------------------------------------------------------------------
+MODS.TOML
+--------------------------------------------------------------------------------
+
+modLoader="javafml"
+loaderVersion="[47,)"
+license="MIT"
+
+[[mods]]
+modId="timoagent"
+version="${mod_version}"
+displayName="TimoAgent - AI NPC"
+description="Иммерсивный AI-NPC, управляемый через естественный язык"
+authors="Timofei"
+
+[[dependencies.timoagent]]
+modId="forge"
+mandatory=true
+versionRange="[47,)"
+ordering="NONE"
+side="SERVER"
+
+[[dependencies.timoagent]]
+modId="minecraft"
+mandatory=true
+versionRange="[1.20.1,1.21)"
+ordering="NONE"
+side="SERVER"
+
+--------------------------------------------------------------------------------
+БЕЗОПАСНОСТЬ
+--------------------------------------------------------------------------------
+
+- Whitelist действий (только из ActionRegistry)
+- Лимит блоков для place/break за тик
+- Запрет на действия в protected зонах
+- Rate limit запросов к brain
+- Валидация всех входных данных от brain
+- Логирование всех действий
+
+================================================================================
